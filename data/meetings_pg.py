@@ -117,9 +117,44 @@ def get_meeting_model(table_name):
             return str(value)
 
         @classmethod
-        def from_json(cls, json_data: dict, obs_domain=None):
+        def occurrences_for(cls, json_data: dict, date_str: str):
+            """列出某次列表查询（date_str）应当为这条返回记录生成的会议行.
+
+            - 普通会议：返回 [None]，按原逻辑生成一行。
+            - 周期性会议：父记录 date 为 null，真实召开在 cycle_sub[] 里；只返回 date_str 命中的期次，
+              父记录本身不再落库（date 为空挂不到任何一天，会污染按日聚合且参会恒空）。
+            """
+            if json_data.get('is_cycle') is True:
+                return [s for s in (json_data.get('cycle_sub') or []) if s.get('date') == date_str]
+            return [None]
+
+        @classmethod
+        def from_json(cls, json_data: dict, obs_domain=None, occurrence=None):
             # 动态生成主键 UUID
-            uuid = f"{json_data['id']}_{json_data['community']}"
+            parent_id = json_data.get('id')
+            community = json_data.get('community')
+            if occurrence:
+                # 周期会议的一期：cycle_sub[].id 是该子表自增主键，与 meeting.id 属于不同表却同号，
+                # 直接当 meeting_id 用会与真实会议串号，因此用 父id:sub_id 复合键保证唯一且不与任何会议 id 冲突。
+                meeting_id = f"{parent_id}:{occurrence.get('sub_id') or occurrence.get('id')}"
+                meeting_date = occurrence.get('date')
+                start = occurrence.get('start') or json_data.get('cycle_start')
+                end = occurrence.get('end') or json_data.get('cycle_end')
+                status = occurrence.get('status')
+                duration_time = f"{start}-{end}" if start and end else json_data.get('duration_time')
+                uuid = f"{meeting_id}_{community}"
+                m_id = parent_id          # 周期性会议原 m_mid 恒为 null，借该列保存父会议 id
+                topic = occurrence.get('topic') or json_data.get('topic')
+            else:
+                meeting_id = parent_id
+                meeting_date = json_data.get('date')
+                start = json_data.get('start')
+                end = json_data.get('end')
+                status = json_data.get('status')
+                duration_time = json_data.get('duration_time')
+                uuid = f"{meeting_id}_{community}"
+                m_id = json_data.get('m_mid')
+                topic = json_data.get('topic')
             # 录制信息: bili_data 有回放链接则平台为 bili, 否则 is_record 为真则存 OBS
             bili_urls = [b.get('replay_url') for b in (json_data.get('bili_data') or []) if b.get('replay_url')]
             is_record = json_data.get('is_record') is True
@@ -127,28 +162,27 @@ def get_meeting_model(table_name):
             replay_url = json.dumps(bili_urls, ensure_ascii=False) if bili_urls else None
             group_name = json_data.get('group_name')
             mid = json_data.get('mid')
-            meeting_date = json_data.get('date')
             obs_url = None
             if is_record and obs_domain and group_name and mid and meeting_date:
                 obs_url = f"https://{obs_domain}/zh/video/{group_name}/{mid}/{meeting_date}"
             # 返回 会议 对象
-            return cls(
+            obj = cls(
                 uuid=uuid,
-                meeting_id=json_data.get('id'),
+                meeting_id=meeting_id,
                 sponsor=json_data.get('sponsor'),
-                sig_name=json_data.get('group_name'),
-                community=json_data.get('community'),
-                topic=json_data.get('topic'),
-                created_at=datetime.strptime(json_data.get('date'), '%Y-%m-%d') if json_data.get('date') else None,
-                start=json_data.get('start'),
-                end=json_data.get('end'),
+                sig_name=group_name,
+                community=community,
+                topic=topic,
+                created_at=datetime.strptime(meeting_date, '%Y-%m-%d') if meeting_date else None,
+                start=start,
+                end=end,
                 etherpad=json_data.get('etherpad'),
                 email_list=json_data.get('email_list'),
                 mid=mid,
                 join_url=json_data.get('join_url'),
                 agenda=json_data.get('agenda'),
                 is_removed="1" if json_data.get('is_delete') is True else None ,
-                m_id=json_data.get('m_mid'),
+                m_id=m_id,
                 platform=json_data.get('platform'),
                 meeting_date=meeting_date,
                 create_time=json_data.get('create_time'),
@@ -158,8 +192,8 @@ def get_meeting_model(table_name):
                 replay_url=replay_url,
                 obs_url=obs_url,
                 duration=cls._to_str(json_data.get('duration')),
-                duration_time=json_data.get('duration_time'),
-                status=cls._to_str(json_data.get('status')),
+                duration_time=duration_time,
+                status=cls._to_str(status),
                 is_cycle="1" if json_data.get('is_cycle') is True else None,
                 cycle_start_date=cls._to_str(json_data.get('cycle_start_date')),
                 cycle_end_date=cls._to_str(json_data.get('cycle_end_date')),
@@ -169,8 +203,24 @@ def get_meeting_model(table_name):
                 cycle_interval=cls._to_str(json_data.get('cycle_interval')),
                 cycle_point=cls._to_str(json_data.get('cycle_point')),
                 cycle_sub=cls._to_str(json_data.get('cycle_sub')),
-                raw_json=json.dumps(json_data, ensure_ascii=False)
+                raw_json=json.dumps(cls._merged_json(json_data, occurrence), ensure_ascii=False)
             )
+            if occurrence:
+                # 非列属性：仅用于取参会，不落库
+                obj.parent_meeting_id = parent_id
+                obj.sub_id = occurrence.get('sub_id')
+            return obj
+
+        @staticmethod
+        def _merged_json(json_data: dict, occurrence=None):
+            """周期会议期次行的 raw_json：父字段打底 + 期次字段覆盖 + 保留父/子关联信息."""
+            if not occurrence:
+                return json_data
+            merged = dict(json_data)
+            merged.update(occurrence)
+            merged['parent_meeting_id'] = json_data.get('id')
+            merged['is_cycle'] = True
+            return merged
     return MeetingInfo
 
 def get_participant_model(table_name):
@@ -298,8 +348,17 @@ class MeetingApi:
         url = f"{self.meeting_host}{self.meeting_info_url}?date={date_str}&community={community}"
         return self.call_api(url)
 
-    def fetch_participants(self, meeting_id, community):
-        url = f"{self.meeting_host}{self.meeting_user_url}/{meeting_id}?community={community}"
+    def fetch_participants(self, meeting_id, community, sub_id=None):
+        """取参会名单.
+
+        周期性会议必须带上子会议 sub_id（服务侧约定）：
+            GET {participants_url}/{id}/?sub_id={sub_id}&community={c}
+        不带 sub_id 时返回的是父会议维度的名单，按期次会拿到错的人或拿不到人.
+        """
+        if sub_id:
+            url = f"{self.meeting_host}{self.meeting_user_url}/{meeting_id}/?sub_id={sub_id}&community={community}"
+        else:
+            url = f"{self.meeting_host}{self.meeting_user_url}/{meeting_id}?community={community}"
         return self.call_api(url)
 
 # ==========================
@@ -339,25 +398,60 @@ class Meetings(object):
             meeting_arr = []
             if meeting_json.get('data', []):
                 for obj in meeting_json['data']:
-                    meeting = self.MeetingInfo.from_json(obj, self.obs_video_domain)
-                    print(f"[DEBUG] meeting_id={meeting.meeting_id}, is_removed={meeting.is_removed!r}, raw_is_delete={obj.get('is_delete')!r}")
-                    meeting_arr.append(meeting)
+                    occurrences = self.MeetingInfo.occurrences_for(obj, date_str)
+                    if obj.get('is_cycle') is True and not occurrences:
+                        print(f"[DEBUG] SKIP parent meeting_id={obj.get('id')} "
+                              f"because no cycle_sub on {date_str}")
+                        continue
+                    for occurrence in occurrences:
+                        meeting = self.MeetingInfo.from_json(obj, self.obs_video_domain, occurrence)
+                        print(f"[DEBUG] meeting_id={meeting.meeting_id}, is_removed={meeting.is_removed!r}, "
+                              f"raw_is_delete={obj.get('is_delete')!r}, "
+                              f"cycle={'Y' if occurrence else 'N'}, parent={getattr(meeting, 'parent_meeting_id', '-')}")
+                        meeting_arr.append(meeting)
                 self.meeting_service.bulk_upsert_meeting(meeting_arr)
             if meeting_arr:
                 self.fetch_participants(meeting_arr)
             print(f"fetch {current_date} meeting info success! count: {len(meeting_arr)}")
             current_date += timedelta(days=1)
 
+    def _participant_attempts(self, meeting):
+        """返回 [(取法标签, callable)].
+
+        周期会议期次只能用「父id + sub_id」：`cycle_sub[].id` 是子记录表主键，与 meeting 表 id 同号但不同表，
+        调 /participants/{cycle_sub.id} 会取到另一场真实会议的参会名单（实测已踩到），故不作为兜底路径.
+        """
+        parent_id = getattr(meeting, 'parent_meeting_id', None)
+        sub_id = getattr(meeting, 'sub_id', None)
+        if parent_id and sub_id:
+            return [('sub_id',
+                     lambda: self.meeting_api.fetch_participants(parent_id, meeting.community, sub_id=sub_id))]
+        return [('meeting', lambda: self.meeting_api.fetch_participants(meeting.meeting_id, meeting.community))]
+
     def fetch_participants(self, meetings):
-        participant_arr = []
+        """逐场取参会并即时落库：单场接口异常只跳过该场，不再丢弃整批.
+
+        旧实现把 bulk_upsert_participants 放在循环结束后统一提交，任一场 raise 会让
+        本轮已取到的全部参会丢失，且异常会冒到 George 直接崩进程.
+        """
+        total = 0
         for meeting in meetings:
-            if meeting.is_removed is None:
-                participants_json = self.meeting_api.fetch_participants(meeting.meeting_id, meeting.community)
-                if participants_json.get('data', []) :
-                    for name in participants_json['data']:
-                        participant = self.Participants.from_meeting(meeting.meeting_id, name)
-                        participant_arr.append(participant)
-                print(f"fetch meeting {meeting.meeting_id} participants success! count: {len(participant_arr)}")
-            else:
+            if meeting.is_removed is not None:
                 print(f"[DEBUG] SKIPPED meeting_id={meeting.meeting_id} because is_removed={meeting.is_removed!r}")
-        self.meeting_service.bulk_upsert_participants(participant_arr)
+                continue
+            names, via = [], '-'
+            for label, call in self._participant_attempts(meeting):
+                try:
+                    data = call().get('data') or []
+                except Exception as e:
+                    print(f"[WARN] participants meeting_id={meeting.meeting_id} via={label} failed: {str(e)[:150]}")
+                    continue
+                if data:
+                    names, via = sorted(set(data)), label
+                    break
+            rows = [self.Participants.from_meeting(meeting.meeting_id, name) for name in names]
+            if rows:
+                self.meeting_service.bulk_upsert_participants(rows)
+            total += len(rows)
+            print(f"fetch meeting {meeting.meeting_id} participants via={via} count: {len(rows)}")
+        return total
